@@ -25,8 +25,31 @@ const (
     ROW_SIZE = ID_SIZE + COLUMN_USERNAME_SIZE + COLUMN_EMAIL_SIZE
     PAGE_SIZE = 4096
     TABLE_MAX_PAGES = 100
-    ROWS_PER_PAGE = PAGE_SIZE / ROW_SIZE
-    TABLE_MAX_ROWS = TABLE_MAX_PAGES * ROWS_PER_PAGE
+
+    NOTE_INTERNAL = 1
+    NODE_LEAF = 2
+
+    NODE_TYPE_SIZE = 4
+    NODE_TYPE_OFFSET = 0
+    IS_ROOT_SIZE = 4
+    IS_ROOT_OFFSET = NODE_TYPE_SIZE
+    PARENT_POINTER_SIZE = 32
+    PARENT_POINTER_OFFSET = IS_ROOT_OFFSET + IS_ROOT_SIZE
+    COMMON_NODE_HEADER_SIZE = NODE_TYPE_SIZE + IS_ROOT_SIZE + PARENT_POINTER_SIZE
+
+    // Leaf Node Header Layout
+    LEAF_NODE_NUM_CELLS_SIZE = 32
+    LEAF_NODE_NUM_CELLS_OFFSET = COMMON_NODE_HEADER_SIZE
+    LEAF_NODE_HEADER_SIZE = COMMON_NODE_HEADER_SIZE + LEAF_NODE_NUM_CELLS_SIZE
+
+    // Leaf Node Body Layout
+    LEAF_NODE_KEY_SIZE = 32
+    LEAF_NODE_KEY_OFFSET = 0
+    LEAF_NODE_VALUE_SIZE = ROW_SIZE
+    LEAF_NODE_VALUE_OFFSET = LEAF_NODE_KEY_OFFSET + LEAF_NODE_KEY_SIZE + LEAF_NODE_VALUE_SIZE
+    LEAF_NODE_SPACE_FOR_CELLS = PAGE_SIZE - LEAF_NODE_HEADER_SIZE
+    LEAF_NODE_MAX_CELLS = LEAF_NODE_SPACE_FOR_CELLS / LEAF_NODE_CELL_SIZE
+
 )
 
 func strLen(in []byte) int {
@@ -65,6 +88,7 @@ func (r *Row) String() string {
 type Pager struct {
     FileDescriptor *os.File
     FileLength int64
+    NumPages uint32
     Pages [TABLE_MAX_PAGES]*[PAGE_SIZE]byte
 }
 func NewPager(filePath string) (*Pager, error) {
@@ -79,15 +103,19 @@ func NewPager(filePath string) (*Pager, error) {
         } else {
             pager.FileLength = stat.Size()
         }
+        pager.NumPages = pager.FileLength / PAGE_SIZE
+        if (pager.FileLength % PAGE_SIZE != 0) {
+            return nil, fmt.Errorf("Db file is not a whole number of pages. Possibly corrupted")
+        }
 
         return &pager, nil
     }
 }
-func (p *Pager) Flush(pageNum int, size int) (error) {
+func (p *Pager) Flush(pageNum int) (error) {
     if p.Pages[pageNum] == nil {
         return fmt.Errorf("Attempted to flush nil page %d", pageNum)
     }
-    _, err := p.FileDescriptor.WriteAt(p.Pages[pageNum][:size], int64(pageNum * PAGE_SIZE))
+    _, err := p.FileDescriptor.WriteAt(p.Pages[pageNum][:PAGE_SIZE], int64(pageNum * PAGE_SIZE))
     if err != nil {
         return err
     }
@@ -107,20 +135,28 @@ func (p *Pager) GetPage(pageNum int) (*[PAGE_SIZE]byte, error) {
         p.FileDescriptor.Read(page)
         p.Pages[pageNum] = (*[PAGE_SIZE]byte)(page)
     }
+    if pageNum >= p.NumPages {
+        p.NumPages = pageNum + 1
+    }
     return p.Pages[pageNum], nil
 }
 
 type Cursor struct {
     Table *Table
-    RowNum uint32
+    PageNum uint32
+    CellNum uint32
     EndOfTable bool
 }
 func NewCursor(table *Table) (*Cursor) {
-    return &Cursor{
+    cursor = &Cursor{
         Table: table,
-        RowNum: 0,
-        EndOfTable: table.RowCount == 0,
+        PageNum: table.RootPageNum,
+        CellNum: 0,
     }
+    rootNode := table.Pager.GetPage(table.RootPageNum)
+    numCells := &rootNode
+    cursor.EndOfTable = numCells == 0
+
 }
 func (c *Cursor) Advance() {
     c.RowNum += 1
@@ -172,6 +208,7 @@ func (c *Cursor) Read() (*Row, error) {
 
 type Table struct {
     RowCount uint32
+    RootPageNum uint32
     Pager *Pager
 }
 func OpenDb(filePath string) (*Table, error) {
@@ -188,26 +225,27 @@ func OpenDb(filePath string) (*Table, error) {
 }
 func (t *Table) Close() error {
     pager := t.Pager
-    fullPages := int(t.RowCount / ROWS_PER_PAGE)
+//    fullPages := int(t.RowCount / ROWS_PER_PAGE)
 
-    for i := 0; i < fullPages; i++ {
+    for i := 0; i < pager.NumPages(); i++ {
         if pager.Pages[i] == nil {
             continue
         }
-        err := pager.Flush(i, PAGE_SIZE)
+        err := pager.Flush(i)
         if err != nil {
             return err
         }
     }
-    numAdditionalRows := t.RowCount % ROWS_PER_PAGE
-    if numAdditionalRows > 0 {
-        if pager.Pages[fullPages] != nil {
-            err := pager.Flush(fullPages, int(numAdditionalRows) * ROW_SIZE)
-            if err != nil {
-                return err
-            }
-        }    
-    }
+    
+//    numAdditionalRows := t.RowCount % ROWS_PER_PAGE
+//    if numAdditionalRows > 0 {
+//        if pager.Pages[fullPages] != nil {
+//            err := pager.Flush(fullPages, int(numAdditionalRows) * ROW_SIZE)
+//            if err != nil {
+//                return err
+//            }
+//        }    
+//    }
     return pager.FileDescriptor.Close()
 }
 
@@ -333,6 +371,8 @@ func exec(dbFile string, in *io.Reader, out *io.Writer) {
         }
     }
 }
+
+
 
 func main() {
     var out io.Writer = os.Stdout
